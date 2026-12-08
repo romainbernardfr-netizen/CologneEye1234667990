@@ -1,191 +1,164 @@
 import hashlib
 import os
-import smtplib
-from email.message import EmailMessage
+import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import requests
-from bs4 import BeautifulSoup
-from google import genai
-from google.genai import types
 from playwright.sync_api import sync_playwright
-from pydantic import BaseModel, Field
 
-# --- CONFIGURATION (Loaded from GitHub Repository Secrets) ---
-URL = "https://www.koeln-triathlon.com/startplatzboerse/"
-STATE_FILE = "last_page_hash.txt"
+TARGET_URL = "https://www.koeln-triathlon.com/startplatzboerse/"
+HASH_FILE = "last_page_hash.txt"
+HEARTBEAT_FILE = "last_heartbeat.txt"
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-
-# Optional notification channels (configure one or several in GitHub Secrets)
-NTFY_TOPIC = os.environ.get("NTFY_TOPIC")
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
-DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
-EMAIL_SENDER = os.environ.get("EMAIL_SENDER")
-EMAIL_APP_PASSWORD = os.environ.get("EMAIL_APP_PASSWORD")
-EMAIL_RECEIVER = os.environ.get("EMAIL_RECEIVER")
+TARGET_DISTANCES = ("mittel", "olymp", "sprint")
+IGNORE_PHRASES = (
+    "keine startplätze",
+    "aktuell sind keine",
+    "derzeit keine",
+    "no starting slots",
+    "currently no",
+)
 
 
-class SlotCheckResult(BaseModel):
-    slots_available: bool = Field(
-        description="True ONLY if at least one real triathlon starting slot (Startplatz) is currently listed for sale."
-    )
-    details: str = Field(
-        description="Summary of available slots (distance, bib number, contact/link) or explanation if empty."
-    )
-
-
-def get_clean_page_text(url: str) -> str:
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page()
-        page.goto(url, wait_until="networkidle", timeout=30000)
-        # Wait up to 6 seconds for the "Lade …" ticket widget to finish rendering
-        page.wait_for_timeout(6000)
-        html = page.content()
-        browser.close()
-
-    soup = BeautifulSoup(html, "html.parser")
-    for tag in soup(["script", "style", "nav", "footer"]):
-        tag.decompose()
-
-    return " ".join(soup.get_text(separator=" ").split())
-
-
-def has_page_changed(text: str) -> bool:
-    current_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            if f.read().strip() == current_hash:
-                return False
-
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        f.write(current_hash)
-    return True
-
-
-def analyze_with_gemini(page_text: str) -> SlotCheckResult:
-    if not GEMINI_API_KEY:
-        raise ValueError("Missing GEMINI_API_KEY environment variable.")
-
-    client = genai.Client(
-        api_key=GEMINI_API_KEY,
-        http_options=types.HttpOptions(timeout=20_000),
-    )
-    prompt = f"""
-    Analyze the text from the Köln Triathlon Startplatzbörse webpage below.
-    Determine if any starting slots (Mitteldistanz, Olympische Distanz, Sprintdistanz, etc.) 
-    are currently listed for transfer/sale under 'Folgende Startplätze werden aktuell angeboten'.
-    Ignore general instructions, placeholder text ('Lade …'), and empty table headers 
-    ('A_Startplatzbörse|B_Startplatzbörse_DE Startnummer Vorname Link Einstellungsdatum') 
-    if there are no actual slot rows listed after 'Einstellungsdatum'.
-
-    Page text:
-    {page_text[:15000]}
-    """
+def send_telegram(message: str) -> bool:
+    token = os.environ.get("TELEGRAM_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        print("TELEGRAM_TOKEN or TELEGRAM_CHAT_ID not set; skipping notification.")
+        return False
 
     try:
-        response = client.models.generate_content(
-            model="gemini-3.8-flash",
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=SlotCheckResult,
-                thinking_config=types.ThinkingConfig(thinking_level="LOW"),
-            ),
-        )
-        return SlotCheckResult.model_validate_json(response.text)
-
-    except Exception as e:
-        print(f"Gemini temporarily unavailable ({e}). Falling back to direct text check...")
-        marker = "Folgende Startplätze werden aktuell angeboten:"
-        if marker in page_text:
-            listing_area = page_text.split(marker, 1)[1].strip()
-            # Strip the empty table header if present
-            header_end = "Einstellungsdatum"
-            if header_end in listing_area:
-                listing_area = listing_area.split(header_end, 1)[1].strip()
-
-            empty_phrases = ("Lade", "Medien.", "Keine ", "Aktuell keine", "Derzeit keine")
-            if listing_area and not listing_area.startswith(empty_phrases):
-                return SlotCheckResult(slots_available=True, details=listing_area[:500])
-        return SlotCheckResult(slots_available=False, details="Fallback check: no slots listed.")
-
-
-def send_notifications(details: str) -> None:
-    sent_any = False
-    message_body = f"🚨 Köln Triathlon Slot Available!\n\n{details}\n\nLink: {URL}"
-
-    # 1. ntfy.sh
-    if NTFY_TOPIC:
-        requests.post(
-            f"https://ntfy.sh/{NTFY_TOPIC}",
-            data=message_body.encode("utf-8"),
-            headers={
-                "Title": "Köln Triathlon Slot Available!",
-                "Priority": "urgent",
-                "Tags": "rotating_light,swimmer,bike,runner",
-                "Click": URL,
-            },
-            timeout=10,
-        )
-        print("Sent notification via ntfy.")
-        sent_any = True
-
-    # 2. Telegram Bot
-    if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
         resp = requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": message_body},
-            timeout=10,
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": message,
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
         )
-        print(f"Telegram response ({resp.status_code}): {resp.text}")
         resp.raise_for_status()
-        sent_any = True
+        return True
+    except Exception as exc:
+        print(f"Failed to send Telegram message: {exc}")
+        return False
 
-    # 3. Discord Webhook
-    if DISCORD_WEBHOOK_URL:
-        requests.post(
-            DISCORD_WEBHOOK_URL,
-            json={"content": message_body},
-            timeout=10,
+
+def fetch_relevant_listings() -> list[str]:
+    listings: list[str] = []
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            )
         )
-        print("Sent notification via Discord.")
-        sent_any = True
+        page = context.new_page()
+        page.goto(TARGET_URL, wait_until="networkidle", timeout=45000)
+        page.wait_for_timeout(2000)
 
-    # 4. Gmail SMTP
-    if EMAIL_SENDER and EMAIL_APP_PASSWORD and EMAIL_RECEIVER:
-        msg = EmailMessage()
-        msg["Subject"] = "🚨 Köln Triathlon Slot Available!"
-        msg["From"] = EMAIL_SENDER
-        msg["To"] = EMAIL_RECEIVER
-        msg.set_content(message_body)
+        # Parse table rows or listing cards/items on the Startplatzbörse page
+        rows = page.locator("table tbody tr, .startplatz-item, .entry-content tr").all()
+        for row in rows:
+            raw_text = " ".join(row.inner_text().split())
+            lower = raw_text.lower()
 
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
-            smtp.login(EMAIL_SENDER, EMAIL_APP_PASSWORD)
-            smtp.send_message(msg)
-        print("Sent notification via Email.")
-        sent_any = True
+            if not raw_text or len(raw_text) < 8:
+                continue
+            if any(phrase in lower for phrase in IGNORE_PHRASES):
+                continue
+            # Skip table header rows
+            if "distanz" in lower and ("preis" in lower or "name" in lower or "kontakt" in lower):
+                continue
+            if any(dist in lower for dist in TARGET_DISTANCES):
+                listings.append(raw_text)
 
-    if not sent_any:
-        print("WARNING: Slots found, but no notification secrets were configured!")
+        # Fallback: check main content blocks if no structured table rows matched
+        if not listings:
+            body_text = page.locator("main, .entry-content, body").first.inner_text()
+            for line in body_text.splitlines():
+                clean = " ".join(line.split())
+                lower = clean.lower()
+                if not clean or len(clean) < 12:
+                    continue
+                if any(phrase in lower for phrase in IGNORE_PHRASES):
+                    continue
+                if any(dist in lower for dist in TARGET_DISTANCES) and (
+                    "€" in clean or "eur" in lower or re.search(r"\b202[67]\b", clean) or "@" in clean
+                ):
+                    listings.append(clean)
+
+        browser.close()
+
+    # Deduplicate while preserving order
+    seen = set()
+    unique_listings = []
+    for item in listings:
+        if item not in seen:
+            seen.add(item)
+            unique_listings.append(item)
+
+    return unique_listings
+
+
+def maybe_send_heartbeat(slot_count: int) -> None:
+    now_berlin = datetime.now(ZoneInfo("Europe/Berlin"))
+    current_hour = now_berlin.hour
+
+    # Trigger once during the 12:00 PM (12) and 8:00 PM (20) windows
+    if current_hour not in (12, 20):
+        return
+
+    slot_key = f"{now_berlin.strftime('%Y-%m-%d')}-{current_hour}"
+    if os.path.exists(HEARTBEAT_FILE):
+        with open(HEARTBEAT_FILE, "r", encoding="utf-8") as f:
+            if f.read().strip() == slot_key:
+                return
+
+    status_line = (
+        f"Active matching slots found: {slot_count}"
+        if slot_count > 0
+        else "No matching slots currently listed."
+    )
+    msg = (
+        f"✅ Köln Triathlon Watcher Heartbeat ({now_berlin.strftime('%d.%m.%Y %H:%M %Z')})\n"
+        f"System is running normally.\n"
+        f"{status_line}"
+    )
+    if send_telegram(msg):
+        with open(HEARTBEAT_FILE, "w", encoding="utf-8") as f:
+            f.write(slot_key)
 
 
 def main() -> None:
-    page_text = get_clean_page_text(URL)
+    listings = fetch_relevant_listings()
+    normalized_payload = "\n".join(listings)
+    current_hash = hashlib.sha256(normalized_payload.encode("utf-8")).hexdigest()
 
-    if not has_page_changed(page_text):
-        print("No change detected on page.")
-        return
+    previous_hash = ""
+    if os.path.exists(HASH_FILE):
+        with open(HASH_FILE, "r", encoding="utf-8") as f:
+            previous_hash = f.read().strip()
 
-    print("Page changed! Asking Gemini to verify...")
-    result = analyze_with_gemini(page_text)
+    if listings and current_hash != previous_hash:
+        formatted_items = "\n• ".join(listings[:15])
+        alert_msg = (
+            f"🚨 KÖLN TRIATHLON STARTPLATZ GEFUNDEN! 🚨\n\n"
+            f"• {formatted_items}\n\n"
+            f"👉 Direkt zur Börse: {TARGET_URL}"
+        )
+        send_telegram(alert_msg)
 
-    if result.slots_available:
-        print(f"SLOTS FOUND: {result.details}")
-        send_notifications(result.details)
-    else:
-        print(f"Page changed, but no slots listed: {result.details}")
+    # Always write current hash (resets cleanly if listings disappear)
+    with open(HASH_FILE, "w", encoding="utf-8") as f:
+        f.write(current_hash)
+
+    # Send 12:00 / 20:00 confirmation heartbeat if due
+    maybe_send_heartbeat(len(listings))
 
 
 if __name__ == "__main__":
