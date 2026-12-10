@@ -6,13 +6,17 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: triathlon-watcher
+  cancel-in-progress: false
+
 jobs:
   check-slots:
     runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -37,5 +41,8 @@ jobs:
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           git add last_page_hash.txt last_heartbeat.txt
-          git diff --staged --quiet || git commit -m "Update state files [skip ci]"
-          git push
+          if ! git diff --staged --quiet; then
+            git commit -m "Update state files [skip ci]"
+            git pull --rebase origin main
+            git push
+          fi
